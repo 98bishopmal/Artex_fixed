@@ -192,6 +192,13 @@ RUN set -eux; \
       'extra=""' \
       'case " $* " in *" -proxy "*|*" -p "*) : ;; *) [ -n "$P" ] && extra="-proxy $P -proxy-internal" ;; esac' \
       'case " $* " in *"-max-host-error"*|*" -mhe "*) : ;; *) extra="$extra -max-host-error 100" ;; esac' \
+      '# Speed defaults so a full-template scan finishes within the command budget' \
+      '# (through a proxy the stock settings time out). Each is only added when the' \
+      '# caller did not already set it, and none changes which templates run.' \
+      'case " $* " in *" -c "*|*"-concurrency"*) : ;; *) extra="$extra -c 50" ;; esac' \
+      'case " $* " in *" -rl "*|*"-rate-limit"*) : ;; *) extra="$extra -rl 300" ;; esac' \
+      'case " $* " in *" -timeout "*) : ;; *) extra="$extra -timeout 5" ;; esac' \
+      'case " $* " in *" -retries "*) : ;; *) extra="$extra -retries 1" ;; esac' \
       'exec "$REAL" "$@" $extra' \
       > /usr/local/bin/nuclei; \
     printf '%s\n' \
