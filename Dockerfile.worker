@@ -147,8 +147,10 @@ COPY --from=wrap-build /out/artex-android-surface /usr/local/bin/artex-android-s
 RUN chmod 0755 /usr/local/bin/artex-android-surface
 
 # Bundled ffuf binary + wordlists: the agent runs in this image, not in the panel.
-COPY --from=wrap-build /out/ffuf /usr/local/bin/ffuf
-RUN chmod 0755 /usr/local/bin/ffuf
+# The real binary lives under /opt/offtools/bin; a proxy-injecting wrapper is
+# installed on PATH as /usr/local/bin/ffuf in the offensive-tooling step below.
+COPY --from=wrap-build /out/ffuf /opt/offtools/bin/ffuf
+RUN chmod 0755 /opt/offtools/bin/ffuf
 COPY wordlists/ /opt/wordlists/
 RUN chmod -R a+rX /opt/wordlists
 
@@ -161,15 +163,65 @@ RUN chmod -R a+rX /app/skills
 # scanning (dalfox), copied from the panel image. These produce evidence-backed
 # findings deterministically; without them the agent can only hand-craft single
 # requests. sqlmap is a Python entrypoint, so expose `python` -> python3.
-COPY --from=offtools /usr/local/bin/nuclei /usr/local/bin/nuclei
-COPY --from=offtools /usr/local/bin/httpx /usr/local/bin/httpx
-COPY --from=offtools /usr/local/bin/dalfox /usr/local/bin/dalfox
+COPY --from=offtools /usr/local/bin/nuclei /opt/offtools/bin/nuclei
+COPY --from=offtools /usr/local/bin/httpx /opt/offtools/bin/httpx
+COPY --from=offtools /usr/local/bin/dalfox /opt/offtools/bin/dalfox
 COPY --from=offtools /opt/sqlmap /opt/sqlmap
 COPY --from=offtools /opt/nuclei-templates /opt/nuclei-templates
-RUN ln -sf /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap \
-    && ln -sf /usr/bin/python3 /usr/local/bin/python \
-    && chmod 0755 /usr/local/bin/nuclei /usr/local/bin/httpx /usr/local/bin/dalfox /opt/sqlmap/sqlmap.py \
-    && chmod -R a+rX /opt/sqlmap /opt/nuclei-templates
+# The sandboxed worker has NO direct route to targets: all egress goes through
+# the per-task proxy, injected as HTTP(S)_PROXY (an HTTP forward proxy that also
+# relays plain-HTTP targets) and ALL_PROXY (SOCKS5). sqlmap, curl and httpx
+# honour those env vars, but nuclei, ffuf and dalfox attempt DIRECT connections,
+# hit "network is unreachable", and skip the target so they never actually scan.
+# Keep each real binary under /opt/offtools/bin and install a wrapper on PATH
+# that forces the tool through the proxy (preferring the HTTP proxy) unless the
+# caller already passed one. nuclei also gets -proxy-internal and a larger
+# host-error budget so a transient proxy hiccup does not drop the whole target.
+# The wrappers append their flag AFTER the caller's args so cobra subcommands
+# (e.g. `dalfox url <target>`) still parse.
+RUN set -eux; \
+    ln -sf /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
+    ln -sf /usr/bin/python3 /usr/local/bin/python; \
+    chmod 0755 /opt/offtools/bin/nuclei /opt/offtools/bin/httpx /opt/offtools/bin/dalfox /opt/sqlmap/sqlmap.py; \
+    chmod -R a+rX /opt/sqlmap /opt/nuclei-templates /opt/offtools; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# Route nuclei through the task egress proxy (worker has no direct route).' \
+      'REAL=/opt/offtools/bin/nuclei' \
+      'P="${HTTP_PROXY:-${ALL_PROXY:-}}"' \
+      'extra=""' \
+      'case " $* " in *" -proxy "*|*" -p "*) : ;; *) [ -n "$P" ] && extra="-proxy $P -proxy-internal" ;; esac' \
+      'case " $* " in *"-max-host-error"*|*" -mhe "*) : ;; *) extra="$extra -max-host-error 100" ;; esac' \
+      'exec "$REAL" "$@" $extra' \
+      > /usr/local/bin/nuclei; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# Route ffuf through the task egress proxy (worker has no direct route).' \
+      'REAL=/opt/offtools/bin/ffuf' \
+      'P="${HTTP_PROXY:-${ALL_PROXY:-}}"' \
+      'extra=""' \
+      'case " $* " in *" -x "*) : ;; *) [ -n "$P" ] && extra="-x $P" ;; esac' \
+      'exec "$REAL" "$@" $extra' \
+      > /usr/local/bin/ffuf; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# Route dalfox through the task egress proxy (worker has no direct route).' \
+      'REAL=/opt/offtools/bin/dalfox' \
+      'P="${HTTP_PROXY:-${ALL_PROXY:-}}"' \
+      'extra=""' \
+      'case " $* " in *"--proxy"*) : ;; *) [ -n "$P" ] && extra="--proxy $P" ;; esac' \
+      'exec "$REAL" "$@" $extra' \
+      > /usr/local/bin/dalfox; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# Route httpx through the task egress proxy (worker has no direct route).' \
+      'REAL=/opt/offtools/bin/httpx' \
+      'P="${HTTP_PROXY:-${ALL_PROXY:-}}"' \
+      'extra=""' \
+      'case " $* " in *"-http-proxy"*|*"-proxy"*) : ;; *) [ -n "$P" ] && extra="-http-proxy $P" ;; esac' \
+      'exec "$REAL" "$@" $extra' \
+      > /usr/local/bin/httpx; \
+    chmod 0755 /usr/local/bin/nuclei /usr/local/bin/ffuf /usr/local/bin/dalfox /usr/local/bin/httpx
 
 USER 10001:10001
 WORKDIR /workspace
