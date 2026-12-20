@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -32,6 +34,14 @@ type openAIContentCompatTransport struct {
 }
 
 func (t openAIContentCompatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Normalize the outgoing request before anything downstream sees it, for
+	// Mistral's bundled chat template: it rejects tool-call IDs that are not
+	// exactly 9 alphanumeric characters, and it rejects any run of same-role
+	// turns after the system message ("roles must alternate"). Either 400s goal
+	// decomposition and the agent loop. See rewriteOutgoingRequest.
+	if req != nil && req.Method == http.MethodPost && req.Body != nil {
+		rewriteOutgoingRequest(req)
+	}
 	resp, err := t.base.RoundTrip(req)
 	// Norma accepts only HTTP 200 for Chat Completions; leave failed responses
 	// untouched so its smaller diagnostic read limit still applies.
@@ -65,6 +75,221 @@ func (t openAIContentCompatTransport) RoundTrip(req *http.Request) (*http.Respon
 		resp.Header.Del("Content-Length")
 	}
 	return resp, nil
+}
+
+// rewriteOutgoingRequest normalizes an outgoing OpenAI Chat Completions request
+// body so Mistral's bundled chat template accepts it. It shortens tool-call IDs
+// to exactly 9 alphanumeric characters (the template raises an exception
+// otherwise, but LM Studio and other servers return 32-char IDs that ARTEX
+// echoes back verbatim), and it coalesces consecutive same-role turns so the
+// conversation strictly alternates user/assistant after the system message (the
+// template raises "roles must alternate" otherwise, and ARTEX sends the date
+// reminder and the task goal as two separate user turns). Both transforms are
+// the most restrictive format every OpenAI-compatible endpoint accepts, so they
+// are safe for non-Mistral models too. Best-effort: on any read/parse error the
+// body is forwarded unchanged so a malformed or oversized request still reaches
+// the provider.
+func rewriteOutgoingRequest(req *http.Request) {
+	body := req.Body
+	if body == nil {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, openAIMaxBufferedResponseBytes+1))
+	_ = body.Close()
+	if err != nil || int64(len(raw)) > openAIMaxBufferedResponseBytes {
+		// The original body is already consumed; forward what was read so the
+		// request is not silently dropped.
+		req.Body = io.NopCloser(bytes.NewReader(raw))
+		req.ContentLength = int64(len(raw))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(raw)), nil
+		}
+		return
+	}
+	out, changed := normalizeOpenAIRequestMessages(raw)
+	if !changed {
+		out = raw
+	}
+	req.Body = io.NopCloser(bytes.NewReader(out))
+	req.ContentLength = int64(len(out))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(out)), nil
+	}
+	if req.Header != nil && req.Header.Get("Content-Length") != "" {
+		req.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	}
+}
+
+// normalizeOpenAIRequestMessages rewrites every assistant tool_calls[].id and
+// every tool-result tool_call_id in a Chat Completions request body to its
+// 9-char form, then coalesces consecutive same-role plain turns so roles
+// alternate. Untouched fields are preserved verbatim as json.RawMessage.
+func normalizeOpenAIRequestMessages(raw []byte) ([]byte, bool) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw, false
+	}
+	messagesRaw, ok := root["messages"]
+	if !ok {
+		return raw, false
+	}
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(messagesRaw, &messages); err != nil {
+		return raw, false
+	}
+	changed := false
+	for i := range messages {
+		// tool-result message: {"role":"tool","tool_call_id":"..."}
+		if idRaw, ok := messages[i]["tool_call_id"]; ok {
+			var id string
+			if err := json.Unmarshal(idRaw, &id); err == nil {
+				if short := shortToolCallID(id); short != id {
+					if enc, err := json.Marshal(short); err == nil {
+						messages[i]["tool_call_id"] = enc
+						changed = true
+					}
+				}
+			}
+		}
+		// assistant message: {"role":"assistant","tool_calls":[{"id":"..."}]}
+		tcRaw, ok := messages[i]["tool_calls"]
+		if !ok {
+			continue
+		}
+		var calls []map[string]json.RawMessage
+		if err := json.Unmarshal(tcRaw, &calls); err != nil {
+			continue
+		}
+		callsChanged := false
+		for j := range calls {
+			idRaw, ok := calls[j]["id"]
+			if !ok {
+				continue
+			}
+			var id string
+			if err := json.Unmarshal(idRaw, &id); err != nil {
+				continue
+			}
+			short := shortToolCallID(id)
+			if short == id {
+				continue
+			}
+			if enc, err := json.Marshal(short); err == nil {
+				calls[j]["id"] = enc
+				callsChanged = true
+			}
+		}
+		if callsChanged {
+			if enc, err := json.Marshal(calls); err == nil {
+				messages[i]["tool_calls"] = enc
+				changed = true
+			}
+		}
+	}
+	if merged, didMerge := coalesceAdjacentPlainMessages(messages); didMerge {
+		messages = merged
+		changed = true
+	}
+	if !changed {
+		return raw, false
+	}
+	encMessages, err := json.Marshal(messages)
+	if err != nil {
+		return raw, false
+	}
+	root["messages"] = encMessages
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// coalesceAdjacentPlainMessages merges consecutive messages that share a role
+// into one, so the sequence strictly alternates user/assistant as Mistral's
+// bundled chat template demands ("After the optional system message,
+// conversation roles must alternate"). ARTEX sends the date reminder and the
+// task goal as two separate user turns, which 400s that template on the very
+// first decomposition request. Only plain text turns are eligible: a message
+// qualifies when it has exactly a "role" of "user" or "assistant" and a string
+// "content", and no other fields — so tool-call turns (tool_calls) and
+// tool-result turns (tool_call_id) are never merged and Mistral's native tool
+// handling still applies. Merged content is joined with a blank line, which is
+// inert for non-Mistral models. Returns the possibly-shortened slice and
+// whether any merge happened.
+func coalesceAdjacentPlainMessages(messages []map[string]json.RawMessage) ([]map[string]json.RawMessage, bool) {
+	// plainRoleContent reports a message's role and string content when it is a
+	// mergeable plain turn (exactly role+content, role user/assistant, content a
+	// JSON string); ok is false otherwise.
+	plainRoleContent := func(m map[string]json.RawMessage) (role, content string, ok bool) {
+		if len(m) != 2 {
+			return "", "", false
+		}
+		roleRaw, hasRole := m["role"]
+		contentRaw, hasContent := m["content"]
+		if !hasRole || !hasContent {
+			return "", "", false
+		}
+		if err := json.Unmarshal(roleRaw, &role); err != nil {
+			return "", "", false
+		}
+		if role != "user" && role != "assistant" {
+			return "", "", false
+		}
+		if err := json.Unmarshal(contentRaw, &content); err != nil {
+			return "", "", false
+		}
+		return role, content, true
+	}
+
+	out := make([]map[string]json.RawMessage, 0, len(messages))
+	merged := false
+	for _, m := range messages {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			if prevRole, prevContent, prevOK := plainRoleContent(prev); prevOK {
+				if curRole, curContent, curOK := plainRoleContent(m); curOK && curRole == prevRole {
+					if enc, err := json.Marshal(prevContent + "\n\n" + curContent); err == nil {
+						prev["content"] = enc
+						merged = true
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	if !merged {
+		return messages, false
+	}
+	return out, true
+}
+
+// shortToolCallID maps an arbitrary tool-call ID to exactly 9 ASCII
+// alphanumerics, deterministically: the same input always yields the same
+// output, so a call's id and its result's tool_call_id (built from the same
+// original) collapse to the same value. Originals are long random strings, so a
+// first-9 slice keeps collisions within a single request negligible; shorter
+// inputs are padded from a hash of the original to reach exactly 9.
+func shortToolCallID(id string) string {
+	var b strings.Builder
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			b.WriteByte(c)
+		}
+	}
+	s := b.String()
+	if len(s) >= 9 {
+		return s[:9]
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	pad := strconv.FormatUint(uint64(h.Sum32()), 36)
+	for len(s) < 9 {
+		s += pad
+	}
+	return s[:9]
 }
 
 // openAIContentJSONBody reads and normalizes a non-streaming JSON response on
