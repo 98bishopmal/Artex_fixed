@@ -49,6 +49,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/adb ./cmd/artex-adb \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-android-surface ./cmd/artex-android-surface
 
+# Offensive tooling source: the already-built panel image (artex:local), which
+# bakes in nuclei + pinned nuclei-templates, sqlmap, httpx and dalfox. Copying
+# from it keeps this worker build offline and reuses the same verified binaries,
+# so the agent — which runs in THIS worker image — can run real scanners and
+# exploit tools instead of only ffuf + hand-crafted requests.
+FROM artex:local AS offtools
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG TARGETARCH
 # Keep these version/checksum values in sync with Dockerfile.mcp-rea; the
@@ -149,11 +156,28 @@ RUN chmod -R a+rX /opt/wordlists
 COPY skills/ /app/skills/
 RUN chmod -R a+rX /app/skills
 
+# Offensive tooling for the agent: template detection (nuclei + pinned
+# templates), SQL-injection exploitation (sqlmap), HTTP probing (httpx) and XSS
+# scanning (dalfox), copied from the panel image. These produce evidence-backed
+# findings deterministically; without them the agent can only hand-craft single
+# requests. sqlmap is a Python entrypoint, so expose `python` -> python3.
+COPY --from=offtools /usr/local/bin/nuclei /usr/local/bin/nuclei
+COPY --from=offtools /usr/local/bin/httpx /usr/local/bin/httpx
+COPY --from=offtools /usr/local/bin/dalfox /usr/local/bin/dalfox
+COPY --from=offtools /opt/sqlmap /opt/sqlmap
+COPY --from=offtools /opt/nuclei-templates /opt/nuclei-templates
+RUN ln -sf /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap \
+    && ln -sf /usr/bin/python3 /usr/local/bin/python \
+    && chmod 0755 /usr/local/bin/nuclei /usr/local/bin/httpx /usr/local/bin/dalfox /opt/sqlmap/sqlmap.py \
+    && chmod -R a+rX /opt/sqlmap /opt/nuclei-templates
+
 USER 10001:10001
 WORKDIR /workspace
 ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
     WORDLISTS_DIR=/opt/wordlists \
-    FFUF_WORDLISTS_DIR=/opt/wordlists
+    FFUF_WORDLISTS_DIR=/opt/wordlists \
+    NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
+    DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true
 CMD ["sleep", "infinity"]
