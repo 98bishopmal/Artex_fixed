@@ -212,6 +212,9 @@ RUN set -eux; \
       '# do not flood results with false positives. Skipped if the caller already' \
       '# calibrates (-ac/-acc) or filters by size/words/lines (-fs/-fw/-fl).' \
       'case " $* " in *" -ac "*|*" -acc "*|*" -fs "*|*" -fw "*|*" -fl "*) : ;; *) extra="$extra -ac" ;; esac' \
+      '# Cap the request rate so full-speed fuzzing does not crash a fragile target' \
+      '# (single-process apps like Juice Shop fall over under uncapped ffuf). Caller wins.' \
+      'case " $* " in *" -rate "*) : ;; *) extra="$extra -rate 40" ;; esac' \
       'exec "$REAL" "$@" $extra' \
       > /usr/local/bin/ffuf; \
     printf '%s\n' \
