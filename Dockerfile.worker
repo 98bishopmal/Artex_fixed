@@ -208,6 +208,10 @@ RUN set -eux; \
       'P="${HTTP_PROXY:-${ALL_PROXY:-}}"' \
       'extra=""' \
       'case " $* " in *" -x "*) : ;; *) [ -n "$P" ] && extra="-x $P" ;; esac' \
+      '# Auto-calibrate so wildcard/SPA responses (a target that 200s every path)' \
+      '# do not flood results with false positives. Skipped if the caller already' \
+      '# calibrates (-ac/-acc) or filters by size/words/lines (-fs/-fw/-fl).' \
+      'case " $* " in *" -ac "*|*" -acc "*|*" -fs "*|*" -fw "*|*" -fl "*) : ;; *) extra="$extra -ac" ;; esac' \
       'exec "$REAL" "$@" $extra' \
       > /usr/local/bin/ffuf; \
     printf '%s\n' \
